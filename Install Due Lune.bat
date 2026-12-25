@@ -30,6 +30,149 @@ $Razor = Join-Path $Cuo 'Data\Plugins\RazorEnhanced'
 $Files = Join-Path $Root 'DueLuneFiles'
 $Tmp   = Join-Path $Root 'download'
 
+$Updater = @'
+# Due Lune updater. Runs from the desktop shortcut, then starts the game.
+# It only fetches Due Lune data files. It never downloads programs or scripts.
+# If anything goes wrong it changes nothing and starts the game anyway.
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
+
+$Base  = 'https://sennaqb.github.io/due-lune/update'
+$Root  = $PSScriptRoot
+$Cuo   = Join-Path $Root 'ClassicUO'
+$Files = Join-Path $Root 'DueLuneFiles'
+$Tmp   = Join-Path $Root 'update-download'
+$Seen  = Join-Path $Root 'update-version.txt'
+
+function Say($t, $c = 'Gray') { Write-Host $t -ForegroundColor $c }
+function Write-Utf8($path, $text) { [IO.File]::WriteAllText($path, $text, (New-Object Text.UTF8Encoding $false)) }
+function Get-Sha($path) { (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash }
+
+function Test-Running {
+    [bool](Get-Process ClassicUO -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -and $_.Path.StartsWith($Cuo, [StringComparison]::OrdinalIgnoreCase) })
+}
+
+function Get-Url($rel, $out, $tag, $small) {
+    $url = "$Base/" + ((($rel -split '/') | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/')
+    if ($Base -like 'http*') { $url += "?v=$tag" }
+    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+    if ($curl) {
+        if ($small) { & $curl.Source -L --fail --silent --connect-timeout 5 --max-time 10 -o $out $url }
+        else { & $curl.Source -L --fail --retry 2 --connect-timeout 10 --speed-limit 1000 --speed-time 20 --progress-bar -o $out $url }
+        if ($LASTEXITCODE -ne 0) { throw "could not download $rel" }
+    } else { (New-Object Net.WebClient).DownloadFile($url, $out) }
+}
+
+# Turns the manifest into a list of safe targets. Anything unexpected stops the update.
+function Get-Plan($m) {
+    foreach ($f in @($m.files)) {
+        $n = "$($f.name)"
+        if ("$($f.sha256)" -notmatch '^[0-9A-Fa-f]{64}$') { throw "bad checksum for $n" }
+        if ($f.to -eq 'files') {
+            if ($n -notmatch '^[A-Za-z0-9][A-Za-z0-9_-]*\.(mul|idx|uop|enu|def)$') { throw "file not allowed: $n" }
+            $dest = Join-Path $Files $n
+        } elseif ($f.to -eq 'client') {
+            if ($n -notmatch '^Data/([A-Za-z0-9][A-Za-z0-9 _-]*/)*[A-Za-z0-9][A-Za-z0-9 _-]*\.(json|xml|txt)$') { throw "file not allowed: $n" }
+            $dest = Join-Path $Cuo $n
+        } else { throw "file not allowed: $n" }
+        New-Object PSObject -Property @{ Name = $n; To = "$($f.to)"; Sha = "$($f.sha256)"; Dest = $dest; Temp = '' }
+    }
+}
+
+function Update-DueLune {
+    if (Test-Running) { return }
+    if (Test-Path -LiteralPath $Tmp) { Remove-Item -LiteralPath $Tmp -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $Tmp, $Files | Out-Null
+
+    $mf = Join-Path $Tmp 'manifest.json'
+    Get-Url 'manifest.json' $mf ([DateTime]::UtcNow.Ticks) $true
+    $m = Get-Content -LiteralPath $mf -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($m.format -ne 1) {
+        Say 'Due Lune has a new installer. Get it from sennaqb.github.io/due-lune' Yellow
+        Start-Sleep -Seconds 6
+        return
+    }
+    $ip = "$($m.server.ip)"; $port = [int]$m.server.port
+    if ($ip -notmatch '^[A-Za-z0-9.-]+$' -or $port -lt 1 -or $port -gt 65535) { throw 'bad server address' }
+
+    $plan = @(Get-Plan $m)
+    $todo = @($plan | Where-Object {
+        if (-not (Test-Path -LiteralPath $_.Dest)) { $true }
+        elseif ($_.To -eq 'client') { $false }      # the player's own copy is never replaced
+        else { (Get-Sha $_.Dest) -ne $_.Sha }
+    })
+
+    # Everything is downloaded and checked before any file is touched.
+    $i = 0
+    foreach ($f in $todo) {
+        $i++
+        Say "Updating $i of $($todo.Count): $($f.Name)" Cyan
+        $f.Temp = Join-Path $Tmp "$i.new"
+        Get-Url "$($f.To)/$($f.Name)" $f.Temp $f.Sha $false
+        if ((Get-Sha $f.Temp) -ne $f.Sha) { throw "$($f.Name) arrived damaged" }
+    }
+    if ($todo.Count -and (Test-Running)) { return }
+
+    $ovr = Join-Path $Files 'overrides.txt'
+    $sf  = Join-Path $Cuo 'settings.json'
+    $s   = Get-Content -LiteralPath $sf -Raw -Encoding UTF8 | ConvertFrom-Json
+    $map = (@($plan | Where-Object { $_.To -eq 'files' } | ForEach-Object { "$($_.Name)=$($_.Dest)" }) -join "`r`n") + "`r`n"
+
+    $done = @()
+    try {
+        foreach ($f in $todo) {
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $f.Dest) | Out-Null
+            $bak = ''
+            if (Test-Path -LiteralPath $f.Dest) { $bak = "$($f.Temp).old"; Copy-Item -LiteralPath $f.Dest -Destination $bak }
+            $done += New-Object PSObject -Property @{ Dest = $f.Dest; Bak = $bak }
+            Copy-Item -LiteralPath $f.Temp -Destination $f.Dest -Force
+        }
+        if (-not (Test-Path -LiteralPath $ovr) -or [IO.File]::ReadAllText($ovr) -ne $map) { Write-Utf8 $ovr $map }
+        if ($s.ip -ne $ip -or $s.port -ne $port -or $s.files_override -ne $ovr) {
+            foreach ($p in @(@('ip', $ip), @('port', $port), @('files_override', $ovr))) {
+                $s | Add-Member -NotePropertyName $p[0] -NotePropertyValue $p[1] -Force
+            }
+            Write-Utf8 "$sf.new" ($s | ConvertTo-Json -Depth 8)
+            Move-Item -LiteralPath "$sf.new" -Destination $sf -Force
+        }
+    } catch {
+        foreach ($d in $done) {
+            if ($d.Bak) { Copy-Item -LiteralPath $d.Bak -Destination $d.Dest -Force -ErrorAction SilentlyContinue }
+            else { Remove-Item -LiteralPath $d.Dest -Force -ErrorAction SilentlyContinue }
+        }
+        throw
+    }
+
+    $old = if (Test-Path -LiteralPath $Seen) { [IO.File]::ReadAllText($Seen).Trim() } else { '' }
+    if ($old -ne "$($m.version)") {
+        Write-Utf8 $Seen "$($m.version)"
+        if ($todo.Count) { Say "Updated to $($m.version)." Green }
+        if ($m.note) { Say "$($m.note)"; Start-Sleep -Seconds 3 }
+    }
+}
+
+try { $Host.UI.RawUI.WindowTitle = 'Due Lune' } catch { }
+Say 'Due Lune: checking for updates...'
+try { Update-DueLune }
+catch {
+    Say "Update skipped: $($_.Exception.Message). Starting the game with what you have." Yellow
+    Start-Sleep -Seconds 2
+}
+Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue
+
+$exe = Join-Path $Cuo 'ClassicUO.exe'
+if (-not $DLNoStart) {
+    try { Start-Process -FilePath $exe -WorkingDirectory $Cuo }
+    catch {
+        Say "The game did not start: $($_.Exception.Message)" Red
+        Say 'Run the Due Lune installer again, or ask in Discord: discord.gg/Ey3dtA2NGM' Yellow
+        Read-Host 'Press Enter to close' | Out-Null
+    }
+}
+'@
+
 function Say($t, $c = 'Gray') { Write-Host $t -ForegroundColor $c }
 
 function Get-UOVersion($dir) {
@@ -238,6 +381,7 @@ function Install-DueLune {
     foreach ($k in $set.Keys) { $s | Add-Member -NotePropertyName $k -NotePropertyValue $set[$k] -Force }
     Write-Utf8 $sf ($s | ConvertTo-Json -Depth 8)
 
+    Write-Utf8 (Join-Path $Root 'update.ps1') $Updater
     New-Shortcut
     Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue
     Say '      ready' Green
@@ -250,8 +394,10 @@ function Install-DueLune {
 function New-Shortcut {
     $sh = New-Object -ComObject WScript.Shell
     $l = $sh.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Desktop')) 'Due Lune.lnk'))
-    $l.TargetPath = Join-Path $Cuo 'ClassicUO.exe'
+    $l.TargetPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $l.Arguments = '-NoProfile -ExecutionPolicy Bypass -Command "& (Join-Path $env:LOCALAPPDATA ''Due Lune\update.ps1'')"'
     $l.WorkingDirectory = $Cuo
+    $l.IconLocation = (Join-Path $Cuo 'ClassicUO.exe') + ',0'
     $l.Description = 'Play Due Lune'
     $l.Save()
 }
